@@ -68,8 +68,11 @@ async function _addUser(fd) {
   if (!/^[a-z0-9._@-]+$/.test(username)) return { err: 'Username can only contain letters, numbers, ., _, - and @.' };
   if (password.length < 4) return { err: 'Password must be at least 4 characters.' };
   if (!['admin', 'moderator'].includes(role)) return { err: 'Choose a valid role.' };
-  if (username === 'admin' || envUsers().some((x) => x.username === username) || (await all('users')).some((x) => String(x.username || '').toLowerCase() === username)) return { err: `User "${username}" already exists.` };
-  const row = await put('users', { username, name: f(fd, 'name'), role, active: true, pass_hash: hashPass(password), created_at: new Date().toISOString() });
+  if (username === 'admin' || username === 'sysad') return { err: `User "${username}" already exists.` };
+  const existing = (await all('users')).find((x) => String(x.username || '').toLowerCase() === username);
+  // A deleted account leaves a "deleted" marker only when it also exists in USERS; its name can be reused.
+  if (existing ? !existing.deleted : envUsers().some((x) => x.username === username)) return { err: `User "${username}" already exists.` };
+  const row = await put('users', { id: existing?.id, username, name: f(fd, 'name'), role, active: true, pass_hash: hashPass(password), created_at: new Date().toISOString() });
   await log(u, 'create', 'user', row.id, { username, role: row.role }); done();
   return { ok: 'User added.' };
 }
@@ -89,6 +92,7 @@ async function _updateUser(username, patch) {
   if (username === u.username && ('role' in patch || 'active' in patch)) throw new Error('You cannot change your own role or disable yourself.');
   const environmentUser = envUsers().find((x) => x.username === username);
   let row = (await all('users')).find((x) => String(x.username || '').toLowerCase() === username);
+  if (row?.deleted) throw new Error('User not found.');
   if (!row) {
     if (!environmentUser) throw new Error('User not found.');
     row = {
@@ -115,25 +119,31 @@ async function _updateUser(username, patch) {
 export async function updateUser(...args) {
   return run('updateUser', _updateUser, args);
 }
-async function _deleteUser(username) {
+// Permanently removes accounts from the database. Accepts one username or a list.
+// Accounts that also come from the USERS environment variable would come back on their own,
+// so for those a small "deleted" marker (no password) is kept instead; it blocks login and hides them.
+async function _deleteUser(usernames) {
   const u = await userManager();
-  username = String(username || '').trim().toLowerCase();
-  if (!username || username === 'admin' || username === 'sysad') throw new Error('This account is protected.');
-  if (username === u.username) throw new Error('You cannot delete your own account.');
-  const environmentUser = envUsers().find((x) => x.username === username);
-  const row = (await all('users')).find((x) => String(x.username || '').toLowerCase() === username);
-  if (!row && !environmentUser) throw new Error('User not found.');
-  if (environmentUser) {
-    const disabled = row || {
-      username, name: environmentUser.name, role: environmentUser.role,
-      pass_hash: hashPass(environmentUser.password), created_at: new Date().toISOString(),
-    };
-    disabled.active = false;
-    await put('users', disabled);
-  } else {
-    await del('users', row.id);
+  const names = [...new Set([].concat(usernames).map((x) => String(x || '').trim().toLowerCase()).filter(Boolean))];
+  if (!names.length) throw new Error('Choose at least one user.');
+  for (const username of names) {
+    if (username === 'admin' || username === 'sysad') throw new Error(`"${username}" is protected and cannot be deleted.`);
+    if (username === u.username) throw new Error('You cannot delete your own account.');
   }
-  await log(u, 'delete', 'user', row?.id || username, { username, ...(environmentUser ? { disabled: true, source: 'USERS environment variable' } : {}) });
+  const stored = await all('users');
+  const env = envUsers();
+  for (const username of names) {
+    const rows = stored.filter((x) => String(x.username || '').toLowerCase() === username);
+    const inEnv = env.some((x) => x.username === username);
+    if ((!rows.length || rows.every((r) => r.deleted)) && !inEnv) throw new Error(`User "${username}" not found.`);
+  }
+  for (const username of names) {
+    const rows = stored.filter((x) => String(x.username || '').toLowerCase() === username);
+    const inEnv = env.some((x) => x.username === username);
+    if (rows.length) await del('users', rows.map((r) => r.id));
+    if (inEnv) await put('users', { username, deleted: true, active: false, deleted_at: new Date().toISOString() });
+    await log(u, 'delete', 'user', rows[0]?.id || username, { username, ...(inEnv ? { note: 'also listed in USERS environment variable; remove it there too' } : {}) });
+  }
   done();
 }
 export async function deleteUser(...args) {

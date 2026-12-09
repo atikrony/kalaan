@@ -9,9 +9,11 @@ export const dynamic = 'force-dynamic';
 export default async function Users() {
   const me = await getUser();
   if (!me || (me.role !== 'admin' && me.username !== 'sysad')) redirect('/');
-  const [stored, initialUsers] = await Promise.all([all('users'), Promise.resolve(envUsers())]);
+  const [rows, initialUsers] = await Promise.all([all('users'), Promise.resolve(envUsers())]);
   const envByUsername = new Map(initialUsers.map((user) => [user.username, user]));
-  const users = stored.map((user) => ({
+  // Rows without a username can't be shown or managed; deleted markers only hide USERS accounts.
+  const stored = rows.filter((user) => user.username).map((user) => ({ ...user, username: String(user.username).toLowerCase() }));
+  const users = stored.filter((user) => !user.deleted).map((user) => ({
     id: user.id, username: user.username, name: user.name, role: user.role,
     active: user.active !== false, source: envByUsername.has(user.username) ? 'USERS environment' : 'Database',
     envBacked: envByUsername.has(user.username), protected: user.username === 'admin' || user.username === 'sysad' || user.username === me.username,
@@ -27,7 +29,7 @@ export default async function Users() {
   if (process.env.APP_PASSWORD && !users.some((user) => user.username === 'admin')) {
     users.push({ username: 'admin', name: 'Owner', role: 'admin', active: true, source: 'APP_PASSWORD', protected: true });
   }
-  users.sort((a, b) => a.username.localeCompare(b.username));
+  users.sort((a, b) => String(a.username).localeCompare(String(b.username)));
   return (<>
     <div className="page-head"><div><h1>Team & access</h1><p>The owner signs in as <b>admin</b> with APP_PASSWORD. Sysad and admins can manage team accounts.</p></div></div>
     <section className="card" style={{ marginBottom: 20 }}>
